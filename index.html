@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>AgentHub · aprobar</title>
+<style>
+body{font:17px/1.45 system-ui,sans-serif;max-width:34rem;margin:0 auto;padding:1rem}
+button,a.boton{display:block;width:100%;box-sizing:border-box;padding:.9rem;margin:.6rem 0;font:inherit;text-align:center;border:1px solid #555;border-radius:.6rem;background:#eee;color:#111;text-decoration:none}
+li{margin:.5rem 0}small{color:#666;word-break:break-all}textarea{width:100%;height:9rem}
+.nuevo{font-weight:700;color:#a40000}#aviso{white-space:pre-wrap}
+@media(prefers-color-scheme:dark){body{background:#111;color:#eee}small{color:#aaa}.nuevo{color:#ff8a80}}
+</style>
+</head>
+<body>
+<h1>AgentHub</h1>
+<div id="vista"></div>
+<p id="aviso" role="status"></p>
+<script>
+"use strict";
+const $ = (tag, text, cls) => { const n = document.createElement(tag); if (text) n.textContent = text; if (cls) n.className = cls; return n; };
+const vista = document.getElementById("vista"), aviso = document.getElementById("aviso");
+const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64u = t => Uint8Array.from(atob(t.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const utf8 = t => new TextEncoder().encode(t);
+const sha256 = async b => new Uint8Array(await crypto.subtle.digest("SHA-256", b));
+const bloque = (tipo, dato) => "```" + tipo + "\n" + JSON.stringify(dato) + "\n```";
+
+function enviar(repo, etiqueta, titulo, cuerpo) {
+  const a = $("a", "Enviar a GitHub", "boton");
+  a.href = "https://github.com/" + repo + "/issues/new?" + new URLSearchParams({labels: etiqueta, title: titulo, body: cuerpo});
+  a.target = "_blank"; a.rel = "noopener noreferrer";
+  const t = $("textarea"); t.value = cuerpo; t.readOnly = true;
+  vista.replaceChildren($("p", "Firmado. Envíelo sin cambiar el texto."), a, t);
+}
+
+async function registrar() {
+  const cred = await navigator.credentials.create({publicKey: {
+    rp: {name: "AgentHub", id: location.hostname},
+    user: {id: crypto.getRandomValues(new Uint8Array(16)), name: "agenthub", displayName: "AgentHub"},
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    pubKeyCredParams: [{type: "public-key", alg: -7}],
+    authenticatorSelection: {authenticatorAttachment: "platform", residentKey: "discouraged", userVerification: "required"},
+    attestation: "none"}});
+  const auth = new Uint8Array(cred.response.getAuthenticatorData()), spki = new Uint8Array(cred.response.getPublicKey());
+  if (auth[32] & 0x18) throw new Error("El teléfono creó una llave sincronizable con la nube. El PC la rechazará; no la use.");
+  if (!(auth[32] & 0x04)) throw new Error("No se verificó la huella ni el PIN.");
+  const huella = [...await sha256(spki)].slice(0, 8).map(x => x.toString(16).padStart(2, "0")).join("");
+  const dato = {origin: location.origin, rpId: location.hostname, credentialId: b64u(cred.rawId), publicKey: b64u(spki), authenticatorData: b64u(auth)};
+  const t = $("textarea"); t.value = bloque("agenthub-register", dato); t.readOnly = true;
+  vista.replaceChildren($("p", "Llave creada en este teléfono. Huella:"), $("h2", huella),
+    $("p", "En el PC debe aparecer la misma. Copie este texto en un issue con la etiqueta agenthub-register."), t);
+}
+
+async function firmar(req, tipo, items) {
+  const ahora = new Date(), manifest = {type: tipo, nonce: req.nonce, away: req.away, items: items,
+    created: ahora.toISOString(), expires: req.expires};
+  const bytes = utf8(JSON.stringify(manifest));
+  const r = await navigator.credentials.get({publicKey: {challenge: await sha256(bytes), rpId: location.hostname,
+    allowCredentials: [{type: "public-key", id: unb64u(req.credentialId)}], userVerification: "required"}});
+  enviar(req.repo, "agenthub-approval", "Aprobación desde el celular", bloque("agenthub-approval", {
+    manifest: b64u(bytes), credentialId: b64u(r.rawId), authenticatorData: b64u(r.response.authenticatorData),
+    clientDataJSON: b64u(r.response.clientDataJSON), signature: b64u(r.response.signature)}));
+}
+
+const intentar = f => async () => { aviso.textContent = ""; try { await f(); } catch (e) { aviso.textContent = "No se pudo: " + e.message; } };
+
+function boton(texto, f) { const b = $("button", texto); b.onclick = intentar(f); return b; }
+
+function pintar() {
+  aviso.textContent = "";
+  if (!location.hash.startsWith("#r=")) {
+    vista.replaceChildren($("p", "No hay ninguna solicitud en este enlace. Registre aquí el teléfono una sola vez."),
+      boton("Registrar este teléfono", registrar));
+    return;
+  }
+  const req = JSON.parse(new TextDecoder().decode(unb64u(location.hash.slice(3))));
+  if (req.v !== 1 || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(req.repo) || !Array.isArray(req.items)) throw new Error("enlace no válido");
+  const lista = $("ul"), marcas = [];
+  for (const i of req.items) {
+    const li = $("li"), etiqueta = $("label"), c = $("input");
+    c.type = "checkbox";  // nada viene marcado: el enlace no decide qué se aprueba
+    etiqueta.append(c, $("span", " " + i.title, i.title.startsWith("NUEVO ") ? "nuevo" : ""));
+    li.append(etiqueta, $("br"), $("small", i.key + " · " + i.hash.slice(0, 16)));
+    lista.append(li); marcas.push([c, i]);
+  }
+  const hijos = [$("p", req.away ? "Modo ausente: hay cosas nuevas (en rojo). Márquelas solo si las reconoce." : "Modo normal: solo renovaciones."),
+    lista, boton("Aprobar lo marcado con huella", async () => {
+      const elegidos = marcas.filter(([c]) => c.checked).map(([, i]) => ({key: i.key, hash: i.hash}));
+      if (!elegidos.length) throw new Error("No hay nada marcado.");
+      await firmar(req, "approve", elegidos);
+    })];
+  if (req.away) hijos.push(boton("Apagar el modo ausente", () => firmar(req, "away_off", [])));
+  vista.replaceChildren(...hijos);
+}
+
+addEventListener("hashchange", intentar(async () => pintar()));
+intentar(async () => pintar())();
+</script>
+</body>
+</html>
